@@ -19,7 +19,13 @@ module Puma
         raise HttpParserError, "Invalid request-target '*' for #{@env[REQUEST_METHOD]}"
       end
 
-      if @env[SERVER_PROTOCOL] != HTTP_10 && !@env.key?(HTTP_HOST)
+      missing_host = if @has_parser_flags
+        (@parser_flags & (FLAG_IS_HTTP_10 | FLAG_HAS_HOST)) == 0
+      else
+        @env[SERVER_PROTOCOL] != HTTP_10 && !@env.key?(HTTP_HOST)
+      end
+
+      if missing_host
         @error_status_code = 400
         @env[HTTP_CONNECTION] = CLOSE
         raise HttpParserError, "Missing Host header"
@@ -34,7 +40,7 @@ module Puma
 
       unless @env[REQUEST_PATH]
         scheme, _, host, = begin
-          URI.split(@env[REQUEST_URI])
+          URI.split(target)
         rescue URI::InvalidURIError
           raise Puma::HttpParserError
         end
@@ -60,10 +66,15 @@ module Puma
     # and fixup keys to comply with Rack's env guidelines.
     #
     def normalize_env
-      unless @env[REQUEST_PATH]
+      env = @env
+      cached_default_port = nil
+      host_overridden = false
+
+      req_path = env[REQUEST_PATH]
+      unless req_path
         # it might be a dumbass full host request header
         uri = begin
-          URI::Generic.new(*URI.split(@env[REQUEST_URI]))
+          URI::Generic.new(*URI.split(env[REQUEST_URI]))
         rescue URI::InvalidURIError
           raise Puma::HttpParserError
         end
@@ -72,34 +83,38 @@ module Puma
         # request-target, it MUST ignore the received Host header field and
         # instead use the host information of the request-target.
         if uri.scheme && uri.host && !uri.host.empty?
-          @env[HTTP_HOST] = uri.port ? "#{uri.host}:#{uri.port}" : uri.host
+          env[HTTP_HOST] = uri.port ? "#{uri.host}:#{uri.port}" : uri.host
+          host_overridden = true
         end
 
-        @env[REQUEST_PATH] = uri.path
+        req_path = uri.path
+        env[REQUEST_PATH] = req_path
 
         # A nil env value will cause a LintError (and fatal errors elsewhere),
         # so only set the env value if there actually is a value.
-        @env[QUERY_STRING] = uri.query if uri.query
+        env[QUERY_STRING] = uri.query if uri.query
       end
 
-      if host = @env[HTTP_HOST]
-        # host can be a hostname, ipv4 or bracketed ipv6. Followed by an optional port.
-        if colon = host.rindex("]:") # IPV6 with port
-          @env[SERVER_NAME] = host[0, colon+1]
-          @env[SERVER_PORT] = host[colon+2, host.bytesize] if colon+2 < host.bytesize
-        elsif !host.start_with?("[") && colon = host.index(":") # not hostname or IPV4 with port
-          @env[SERVER_NAME] = host[0, colon]
-          @env[SERVER_PORT] = host[colon+1, host.bytesize] if colon+1 < host.bytesize
+      if (host = env[HTTP_HOST])
+        if !host_overridden && @has_parser_flags && (@parser_flags & FLAG_HAS_HOST) != 0 &&
+            (hname = @parser.host_name)
+          hport = @parser.host_port
+          if hport.nil?
+            env[SERVER_NAME] = host
+            env[SERVER_PORT] = (cached_default_port = default_server_port)
+          else
+            env[SERVER_NAME] = hname.dup
+            env[SERVER_PORT] = hport.dup unless hport.empty?
+          end
         else
-          @env[SERVER_NAME] = host
-          @env[SERVER_PORT] = default_server_port
+          cached_default_port = normalize_host_ruby(env, host)
         end
       else
-        @env[SERVER_NAME] = LOCALHOST
-        @env[SERVER_PORT] = default_server_port
+        env[SERVER_NAME] = LOCALHOST
+        env[SERVER_PORT] = (cached_default_port = default_server_port)
       end
 
-      @env[PATH_INFO] = @env[REQUEST_PATH].to_s # #to_s in case it's nil
+      env[PATH_INFO] = req_path.is_a?(::String) ? req_path : req_path.to_s # #to_s in case it's nil
 
       # From https://www.ietf.org/rfc/rfc3875 :
       # "Script authors should be aware that the REMOTE_ADDR and
@@ -110,43 +125,47 @@ module Puma
       # intermediary acting on behalf of the actual source client."
       #
 
-      unless @env.key?(REMOTE_ADDR)
-        begin
-          addr = peerip
-        rescue Errno::ENOTCONN
-          # Client disconnects can result in an inability to get the
-          # peeraddr from the socket; default to unspec.
-          if peer_family == Socket::AF_INET6
-            addr = UNSPECIFIED_IPV6
-          else
-            addr = UNSPECIFIED_IPV4
+      unless env.key?(REMOTE_ADDR)
+        if @peerip && !@peerip.empty? && !@remote_addr_header
+          addr = @peerip
+        else
+          begin
+            addr = peerip
+          rescue Errno::ENOTCONN
+            # Client disconnects can result in an inability to get the
+            # peeraddr from the socket; default to unspec.
+            if peer_family == Socket::AF_INET6
+              addr = UNSPECIFIED_IPV6
+            else
+              addr = UNSPECIFIED_IPV4
+            end
+          end
+
+          # Set unix socket addrs to localhost
+          if addr.empty?
+            addr = peer_family == Socket::AF_INET6 ? LOCALHOST_IPV6 : LOCALHOST_IPV4
           end
         end
 
-        # Set unix socket addrs to localhost
-        if addr.empty?
-          addr = peer_family == Socket::AF_INET6 ? LOCALHOST_IPV6 : LOCALHOST_IPV4
-        end
-
-        @env[REMOTE_ADDR] = addr
+        env[REMOTE_ADDR] = addr
       end
 
       # The legacy HTTP_VERSION header can be sent as a client header.
       # Rack v4 may remove using HTTP_VERSION.  If so, remove this line.
-      @env[HTTP_VERSION] = @env[SERVER_PROTOCOL] if @env_set_http_version
+      env[HTTP_VERSION] = env[SERVER_PROTOCOL] if @env_set_http_version
 
-      @env[PUMA_SOCKET] = @io
+      env[PUMA_SOCKET] = @io
 
-      if @env[HTTPS_KEY] && @io.peercert
-        @env[PUMA_PEERCERT] = @io.peercert
+      if env[HTTPS_KEY] && @io.peercert
+        env[PUMA_PEERCERT] = @io.peercert
       end
 
-      @env[HIJACK_P] = true
-      @env[HIJACK] = method(:full_hijack).to_proc
+      env[HIJACK_P] = true
+      env[HIJACK] = (@full_hijack_proc ||= -> { full_hijack })
 
       input = @body.nil? || @body.equal?(Client::EmptyBody) ? @empty_rack_input : @body
-      @env[RACK_INPUT] = input if input
-      @env[RACK_URL_SCHEME] ||= default_server_port == PORT_443 ? HTTPS : HTTP
+      env[RACK_INPUT] = input if input
+      env[RACK_URL_SCHEME] ||= (cached_default_port || default_server_port) == PORT_443 ? HTTPS : HTTP
     end
 
     # Fixup any headers with `,` in the name to have `_` now. We emit
@@ -164,33 +183,39 @@ module Puma
     # @version 5.0.3
     #
     def req_env_post_parse
-      to_delete = nil
-      to_add = nil
-      underscore_headers = nil
+      env = @env
 
-      @env.each do |k,v|
-        next unless k.start_with?("HTTP_") && k.include?(",")
+      if !@has_parser_flags ||
+          ((@parser_flags & FLAG_HAS_UNDERSCORE) != 0 &&
+           !@parser.finalize_underscore_headers(env, @allow_underscore_headers))
+        to_delete = nil
+        to_add = nil
+        underscore_headers = nil
 
-        (underscore_headers ||= []) << k.delete_prefix("HTTP_").tr("_,", "-_")
-        next if @allow_underscore_headers && UNMASKABLE_HEADERS.key?(k)
+        env.each do |k, v|
+          next unless k.start_with?("HTTP_") && k.include?(",")
 
-        (to_delete ||= []) << k
-        next unless @allow_underscore_headers
+          (underscore_headers ||= []) << k.delete_prefix("HTTP_").tr("_,", "-_")
+          next if @allow_underscore_headers && UNMASKABLE_HEADERS.key?(k)
 
-        new_k = k.tr(",", "_")
-        next if @env.key?(new_k)
+          (to_delete ||= []) << k
+          next unless @allow_underscore_headers
 
-        (to_add ||= {})[new_k] = v
-      end
+          new_k = k.tr(",", "_")
+          next if env.key?(new_k)
 
-      @env[PUMA_UNDERSCORE_HEADERS] = underscore_headers if underscore_headers
+          (to_add ||= {})[new_k] = v
+        end
 
-      if to_delete # rubocop:disable Style/SafeNavigation
-        to_delete.each { |k| env.delete(k) }
-      end
+        env[PUMA_UNDERSCORE_HEADERS] = underscore_headers if underscore_headers
 
-      if to_add
-        @env.merge! to_add
+        if to_delete # rubocop:disable Style/SafeNavigation
+          to_delete.each { |k| env.delete(k) }
+        end
+
+        if to_add
+          env.merge! to_add
+        end
       end
 
       # A rack extension. If the app writes #call'ables to this
@@ -206,8 +231,15 @@ module Puma
     # @return [Puma::Const::PORT_443,Puma::Const::PORT_80]
     #
     def default_server_port
-      if HTTP_ON_VALUES[@env[HTTPS_KEY]] ||
-          @env[HTTP_X_FORWARDED_PROTO]&.start_with?(HTTPS) ||
+      if (https = @env[HTTPS_KEY]) && HTTP_ON_VALUES[https]
+        return PORT_443
+      end
+
+      if @has_parser_flags && (@parser_flags & FLAG_HAS_PROXY_HTTPS) == 0
+        return PORT_80
+      end
+
+      if @env[HTTP_X_FORWARDED_PROTO]&.start_with?(HTTPS) ||
           @env[HTTP_X_FORWARDED_SCHEME] == HTTPS ||
           @env[HTTP_X_FORWARDED_SSL] == "on"
         PORT_443
@@ -215,5 +247,22 @@ module Puma
         PORT_80
       end
     end
+
+    def normalize_host_ruby(env, host)
+      if (colon = host.rindex("]:")) # IPv6 with port
+        env[SERVER_NAME] = host[0, colon + 1]
+        port = host[(colon + 2)..]
+      elsif !host.start_with?("[") && (colon = host.index(":")) # not hostname or IPV4 with port
+        env[SERVER_NAME] = host[0, colon]
+        port = host[(colon + 1)..]
+      else
+        env[SERVER_NAME] = host
+        return env[SERVER_PORT] = default_server_port
+      end
+
+      env[SERVER_PORT] = port unless port.empty?
+      nil
+    end
+    private :normalize_host_ruby
   end
 end
